@@ -170,7 +170,8 @@ jobs:
           if (Test-Path -Path $libtorchPath -PathType Leaf) {
             $libtorchPath = Split-Path -Path $libtorchPath -Parent
           }
-          $nativeVersions = Get-Content 'epsilon-reviewer\desktop\native-versions.json' -Raw | ConvertFrom-Json
+          $nativeMetaPath = if (Test-Path 'epsilon-reviewer\desktop\native.json') { 'epsilon-reviewer\desktop\native.json' } else { 'epsilon-reviewer\desktop\native-versions.json' }
+          $nativeVersions = Get-Content $nativeMetaPath -Raw | ConvertFrom-Json
           $defaultDir = Join-Path $env:USERPROFILE ".djl.ai\pytorch\$($nativeVersions.libtorch)-cpu-win-x86_64"
           if (-not (Test-Path -Path $libtorchPath -PathType Container)) {
             if (Test-Path -Path $defaultDir -PathType Container) {
@@ -351,7 +352,8 @@ jobs:
           $engineJar = (Resolve-Path 'desktop\engine\lib\epsilon-reviewer.jar').Path
           $nativeDir = (Resolve-Path 'desktop\engine\native').Path
           $jreJava = (Resolve-Path 'desktop\engine\runtime\bin\java.exe').Path
-          $nativeVersions = Get-Content 'desktop\native-versions.json' -Raw | ConvertFrom-Json
+          $nativeMetaPath = if (Test-Path 'desktop\native.json') { 'desktop\native.json' } else { 'desktop\native-versions.json' }
+          $nativeVersions = Get-Content $nativeMetaPath -Raw | ConvertFrom-Json
 
           & javac -cp $engineJar -d $smokeDir $smokeJava
           if ($LASTEXITCODE -ne 0) { throw "javac smoke check failed with exit code $LASTEXITCODE" }
