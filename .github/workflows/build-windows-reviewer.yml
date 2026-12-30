@@ -1,0 +1,486 @@
+name: Build Windows Reviewer
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA in this fork to build (e.g. feat/sanma-moshimo-nuki)"
+        type: string
+        required: false
+        default: main
+      include_4p_model:
+        description: "Bundle Epsilon-Prism v760 (4P) weights"
+        type: boolean
+        required: false
+        default: true
+      include_3p_model:
+        description: "Bundle Epsilon-Prism 3P u3-v413 weights"
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: "Publish outputs to a GitHub Pre-release in this fork for direct download"
+        type: boolean
+        required: false
+        default: true
+      release_tag:
+        description: "Optional release tag (defaults to win-<sanitized-ref>-<short-sha>)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  build:
+    name: Build Windows x64 (.exe + portable .zip)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Validate inputs
+        env:
+          INCLUDE_4P: ${{ inputs.include_4p_model }}
+          INCLUDE_3P: ${{ inputs.include_3p_model }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:INCLUDE_4P -ne 'true' -and $env:INCLUDE_3P -ne 'true') {
+            throw "At least one of include_4p_model or include_3p_model must be true."
+          }
+
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref_name }}
+
+      - name: Record target commit metadata
+        id: meta
+        env:
+          INPUT_REF: ${{ inputs.ref || github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($shortSha)) {
+            throw "Failed to resolve short SHA."
+          }
+          $fullSha = (git rev-parse HEAD).Trim()
+          $sanitizedRef = ($env:INPUT_REF -replace '[^A-Za-z0-9._-]+', '-').Trim('-')
+          if ([string]::IsNullOrWhiteSpace($sanitizedRef)) { $sanitizedRef = 'build' }
+          if ($sanitizedRef.Length -gt 48) { $sanitizedRef = $sanitizedRef.Substring(0, 48).Trim('-') }
+          $tag = if ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+            "win-$sanitizedRef-$shortSha"
+          } else {
+            $env:INPUT_RELEASE_TAG.Trim()
+          }
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full_sha=$fullSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "target_ref=$($env:INPUT_REF)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building ref='$($env:INPUT_REF)' sha='$shortSha' release_tag='$tag'"
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: epsilon-reviewer/package-lock.json
+
+      - name: Configure Maven authentication for djl-rocm GitHub Packages
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m2Dir = Join-Path $env:USERPROFILE '.m2'
+          New-Item -ItemType Directory -Force -Path $m2Dir | Out-Null
+          $settingsPath = Join-Path $m2Dir 'settings.xml'
+          $actor = [System.Security.SecurityElement]::Escape($env:GITHUB_ACTOR)
+          $token = [System.Security.SecurityElement]::Escape($env:GITHUB_TOKEN)
+          @"
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+            <servers>
+              <server>
+                <id>github</id>
+                <username>$actor</username>
+                <password>$token</password>
+              </server>
+            </servers>
+          </settings>
+          "@ | Set-Content -Path $settingsPath -Encoding utf8
+          Write-Host "Wrote Maven settings.xml for GitHub Packages."
+
+      - name: Build Reviewer backend jars (all + desktop)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\mvnw.cmd -B -Pdesktop -pl epsilon-reviewer/backend -am -DskipTests package
+          if ($LASTEXITCODE -ne 0) {
+            throw "Maven package failed with exit code $LASTEXITCODE"
+          }
+          foreach ($jar in @(
+            'epsilon-reviewer\backend\target\epsilon-reviewer-1.0-SNAPSHOT-all.jar',
+            'epsilon-reviewer\backend\target\epsilon-reviewer-1.0-SNAPSHOT-desktop.jar'
+          )) {
+            if (-not (Test-Path $jar)) {
+              throw "Expected jar not found: $jar"
+            }
+          }
+
+      - name: Fetch Windows CPU libtorch via DJL
+        id: libtorch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fetchJava = Join-Path $env:RUNNER_TEMP 'FetchLibtorch.java'
+          @'
+          import ai.djl.pytorch.jni.LibUtils;
+
+          public class FetchLibtorch {
+            public static void main(String[] args) {
+              LibUtils.loadLibrary();
+              System.out.println("LIBTORCH_DIR=" + LibUtils.getLibtorchPath());
+            }
+          }
+          '@ | Set-Content -Path $fetchJava -Encoding utf8
+
+          $allJar = (Resolve-Path 'epsilon-reviewer\backend\target\epsilon-reviewer-1.0-SNAPSHOT-all.jar').Path
+          $output = & java -cp $allJar $fetchJava
+          if ($LASTEXITCODE -ne 0) {
+            throw "FetchLibtorch failed with exit code $LASTEXITCODE"
+          }
+          $output | ForEach-Object { Write-Host $_ }
+          $dirLine = $output | Where-Object { $_ -like 'LIBTORCH_DIR=*' } | Select-Object -Last 1
+          if (-not $dirLine) {
+            throw "Could not determine libtorch directory from FetchLibtorch output."
+          }
+          $libtorchPath = $dirLine.Substring('LIBTORCH_DIR='.Length).Trim()
+          if (Test-Path -Path $libtorchPath -PathType Leaf) {
+            $libtorchPath = Split-Path -Path $libtorchPath -Parent
+          }
+          $nativeVersions = Get-Content 'epsilon-reviewer\desktop\native-versions.json' -Raw | ConvertFrom-Json
+          $defaultDir = Join-Path $env:USERPROFILE ".djl.ai\pytorch\$($nativeVersions.libtorch)-cpu-win-x86_64"
+          if (-not (Test-Path -Path $libtorchPath -PathType Container)) {
+            if (Test-Path -Path $defaultDir -PathType Container) {
+              $libtorchPath = $defaultDir
+            } else {
+              throw "libtorch directory does not exist: $libtorchPath (nor $defaultDir)"
+            }
+          }
+          "dir=$libtorchPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Using libtorch directory: $libtorchPath"
+
+      - name: Build slim Windows JRE with jlink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $desktopJar = (Resolve-Path 'epsilon-reviewer\backend\target\epsilon-reviewer-1.0-SNAPSHOT-desktop.jar').Path
+          $jdepsOut = & jdeps --ignore-missing-deps --print-module-deps --multi-release 21 $desktopJar
+          if ($LASTEXITCODE -ne 0) {
+            throw "jdeps failed with exit code $LASTEXITCODE"
+          }
+          $jdepsOut | ForEach-Object { Write-Host $_ }
+          $moduleLine = $jdepsOut |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -match '^[a-z0-9_.]+(,[a-z0-9_.]+)*$' } |
+            Select-Object -Last 1
+          if (-not $moduleLine) {
+            throw "Could not parse module list from jdeps output."
+          }
+          $modules = @($moduleLine -split ',') + @('jdk.crypto.ec') |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique |
+            Sort-Object
+          $moduleCsv = $modules -join ','
+          Write-Host "jlink modules: $moduleCsv"
+
+          $jreOut = Join-Path $env:RUNNER_TEMP 'jre-win-x64'
+          if (Test-Path $jreOut) {
+            Remove-Item -Recurse -Force $jreOut
+          }
+          & jlink `
+            --add-modules $moduleCsv `
+            --strip-debug `
+            --no-man-pages `
+            --no-header-files `
+            --compress=zip-6 `
+            --output $jreOut
+          if ($LASTEXITCODE -ne 0) {
+            throw "jlink failed with exit code $LASTEXITCODE"
+          }
+          $javaExe = Join-Path $jreOut 'bin\java.exe'
+          if (-not (Test-Path $javaExe)) {
+            throw "Expected jlink java.exe not found: $javaExe"
+          }
+
+      - name: Download official model weights and generate models.json
+        env:
+          INCLUDE_4P: ${{ inputs.include_4p_model }}
+          INCLUDE_3P: ${{ inputs.include_3p_model }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dlRoot = Join-Path $env:RUNNER_TEMP 'models-dl'
+          if (Test-Path $dlRoot) { Remove-Item -Recurse -Force $dlRoot }
+          New-Item -ItemType Directory -Force -Path $dlRoot | Out-Null
+
+          function Download-Model {
+            param(
+              [string]$Url,
+              [string]$Name
+            )
+            $zipPath = Join-Path $dlRoot "$Name.zip"
+            $extractDir = Join-Path $dlRoot $Name
+            Write-Host "Downloading $Url -> $zipPath"
+            Invoke-WebRequest -Uri $Url -OutFile $zipPath -UseBasicParsing
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $policyFile = Get-ChildItem -Path $extractDir -Recurse -Filter 'policy.json' | Select-Object -First 1
+            if (-not $policyFile) {
+              throw "Could not find policy.json after extracting $Name.zip"
+            }
+            return $policyFile.Directory.FullName
+          }
+
+          $models = @()
+          $defaultModels = @()
+
+          if ($env:INCLUDE_4P -eq 'true') {
+            $dir4p = Download-Model `
+              -Url 'https://github.com/KoutaChan/Epsilon/releases/download/epsilon-prism-v760/epsilon-prism-v760.zip' `
+              -Name 'epsilon-prism-v760'
+            $models += [ordered]@{
+              modelId     = 'epsilon-prism-v2'
+              revision    = 'epsilon-prism-v760'
+              displayName = 'Epsilon-Prism'
+              version     = 'v760'
+              series      = 'epsilon-prism'
+              variant     = 'TENHOU_4P'
+              checkpoint  = $dir4p
+              options     = [ordered]@{ device = 'cpu' }
+            }
+            $defaultModels += [ordered]@{
+              modelId  = 'epsilon-prism-v2'
+              revision = 'epsilon-prism-v760'
+            }
+          }
+
+          if ($env:INCLUDE_3P -eq 'true') {
+            $dir3p = Download-Model `
+              -Url 'https://github.com/KoutaChan/Epsilon/releases/download/epsilon-prism-3p-u3-v413/epsilon-prism-3p-u3-v413.zip' `
+              -Name 'epsilon-prism-3p-u3-v413'
+            $models += [ordered]@{
+              modelId     = 'epsilon-prism-3p'
+              revision    = 'epsilon-prism-3p-u3-v413'
+              displayName = 'Epsilon-Prism 3P'
+              version     = 'u3-v413'
+              series      = 'epsilon-prism'
+              variant     = 'TENHOU_3P'
+              checkpoint  = $dir3p
+              options     = [ordered]@{ device = 'cpu' }
+            }
+            $defaultModels += [ordered]@{
+              modelId  = 'epsilon-prism-3p'
+              revision = 'epsilon-prism-3p-u3-v413'
+            }
+          }
+
+          $catalog = [ordered]@{
+            models        = $models
+            defaultModels = $defaultModels
+          }
+          $modelsJsonPath = Join-Path $dlRoot 'models.json'
+          $catalog | ConvertTo-Json -Depth 10 | Set-Content -Path $modelsJsonPath -Encoding utf8
+          Write-Host "Generated $modelsJsonPath"
+          Get-Content $modelsJsonPath
+
+      - name: Install npm dependencies, build web & desktop, and stage engine
+        working-directory: epsilon-reviewer
+        env:
+          LIBTORCH_DIR: ${{ steps.libtorch.outputs.dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & npm ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
+
+          & npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
+
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'jre-win-x64'
+          $modelsJson = Join-Path $env:RUNNER_TEMP 'models-dl\models.json'
+          $desktopJar = (Resolve-Path 'backend\target\epsilon-reviewer-1.0-SNAPSHOT-desktop.jar').Path
+          $stageArgs = @(
+            'run', 'desktop:engine', '--',
+            '--runtime', $runtimeDir,
+            '--jar', $desktopJar,
+            '--models', $modelsJson,
+            '--libtorch', $env:LIBTORCH_DIR
+          )
+          & npm @stageArgs
+          if ($LASTEXITCODE -ne 0) { throw "stage-engine failed with exit code $LASTEXITCODE" }
+
+      - name: Smoke-test staged desktop engine offline
+        working-directory: epsilon-reviewer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'smoke'
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+
+          $smokeJava = Join-Path $smokeDir 'SmokeCheck.java'
+          @'
+          import ai.djl.pytorch.jni.LibUtils;
+
+          public class SmokeCheck {
+            public static void main(String[] args) {
+              LibUtils.loadLibrary();
+              System.out.println("OFFLINE_SMOKE_OK version=" + LibUtils.getVersion());
+            }
+          }
+          '@ | Set-Content -Path $smokeJava -Encoding utf8
+
+          $engineJar = (Resolve-Path 'desktop\engine\lib\epsilon-reviewer.jar').Path
+          $nativeDir = (Resolve-Path 'desktop\engine\native').Path
+          $jreJava = (Resolve-Path 'desktop\engine\runtime\bin\java.exe').Path
+          $nativeVersions = Get-Content 'desktop\native-versions.json' -Raw | ConvertFrom-Json
+
+          & javac -cp $engineJar -d $smokeDir $smokeJava
+          if ($LASTEXITCODE -ne 0) { throw "javac smoke check failed with exit code $LASTEXITCODE" }
+
+          $djlCache = Join-Path $smokeDir 'djl-cache'
+          New-Item -ItemType Directory -Force -Path $djlCache | Out-Null
+          $env:PYTORCH_LIBRARY_PATH = $nativeDir
+          $env:PYTORCH_FLAVOR = 'cpu'
+          $env:PYTORCH_VERSION = $nativeVersions.libtorch
+          $env:DJL_OFFLINE = 'true'
+          $env:OPT_OUT_TRACKING = 'true'
+          $env:DJL_CACHE_DIR = $djlCache
+          $env:ENGINE_CACHE_DIR = $djlCache
+
+          & $jreJava -cp "$engineJar;$smokeDir" SmokeCheck
+          if ($LASTEXITCODE -ne 0) { throw "Offline smoke check failed with exit code $LASTEXITCODE" }
+
+      - name: Package Windows installer (.exe) and portable (.zip)
+        working-directory: epsilon-reviewer/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ebArgs = @(
+            'electron-builder',
+            '--win', 'nsis', 'dir',
+            '--x64',
+            '--publish', 'never',
+            '-c.nsis.oneClick=false',
+            '-c.nsis.allowToChangeInstallationDirectory=true',
+            '-c.nsis.artifactName=Epsilon-AI-Reviewer-Setup-win-x64.exe'
+          )
+          & npx @ebArgs
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder failed with exit code $LASTEXITCODE" }
+
+          $setupExe = 'release\Epsilon-AI-Reviewer-Setup-win-x64.exe'
+          $unpackedDir = 'release\win-unpacked'
+          $unpackedExe = Join-Path $unpackedDir 'Epsilon AI Reviewer.exe'
+          if (-not (Test-Path $setupExe)) { throw "Installer not found: $setupExe" }
+          if (-not (Test-Path $unpackedExe)) { throw "Unpacked exe not found: $unpackedExe" }
+
+          $portableZip = (Resolve-Path 'release').Path + '\Epsilon-AI-Reviewer-portable-win-x64.zip'
+          if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
+          Push-Location $unpackedDir
+          try {
+            & 7z a -tzip -mx=5 $portableZip '*'
+            if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+          $checksumFile = 'release\SHA256SUMS.txt'
+          $lines = foreach ($file in @(
+            'release\Epsilon-AI-Reviewer-Setup-win-x64.exe',
+            'release\Epsilon-AI-Reviewer-portable-win-x64.zip'
+          )) {
+            $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Path $file -Leaf
+            "$hash  $name"
+          }
+          $lines | Set-Content -Path $checksumFile -Encoding ascii
+          Write-Host "=== Release outputs ==="
+          Get-ChildItem release | Where-Object { -not $_.PSIsContainer } | Format-Table Name, Length
+          Get-Content $checksumFile
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: epsilon-ai-reviewer-win-x64
+          path: |
+            epsilon-reviewer/desktop/release/Epsilon-AI-Reviewer-Setup-win-x64.exe
+            epsilon-reviewer/desktop/release/Epsilon-AI-Reviewer-portable-win-x64.zip
+            epsilon-reviewer/desktop/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Pre-release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          TARGET_REF: ${{ steps.meta.outputs.target_ref }}
+          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
+          INCLUDE_4P: ${{ inputs.include_4p_model }}
+          INCLUDE_3P: ${{ inputs.include_3p_model }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = @(
+            'epsilon-reviewer\desktop\release\Epsilon-AI-Reviewer-Setup-win-x64.exe',
+            'epsilon-reviewer\desktop\release\Epsilon-AI-Reviewer-portable-win-x64.zip',
+            'epsilon-reviewer\desktop\release\SHA256SUMS.txt'
+          )
+          $modelList = @()
+          if ($env:INCLUDE_4P -eq 'true') { $modelList += 'Epsilon-Prism v760 (4P)' }
+          if ($env:INCLUDE_3P -eq 'true') { $modelList += 'Epsilon-Prism 3P u3-v413 (3P)' }
+          $notes = @(
+            "Automated Windows x64 build of Epsilon AI Reviewer.",
+            "",
+            "- Source ref: ``$($env:TARGET_REF)``",
+            "- Commit: ``$($env:FULL_SHA)``",
+            "- Bundled models: $($modelList -join ', ')",
+            "",
+            "### Downloads",
+            "- ``Epsilon-AI-Reviewer-Setup-win-x64.exe`` — installer (Windows x64)",
+            "- ``Epsilon-AI-Reviewer-portable-win-x64.zip`` — portable archive (unzip and run ``Epsilon AI Reviewer.exe``)",
+            "- ``SHA256SUMS.txt`` — SHA-256 checksums"
+          ) -join "`n"
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes | Set-Content -Path $notesFile -Encoding utf8
+
+          & gh release view $env:RELEASE_TAG 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release edit $env:RELEASE_TAG --prerelease --title "Epsilon AI Reviewer ($($env:RELEASE_TAG))" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+            & gh release upload $env:RELEASE_TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+          } else {
+            & gh release create $env:RELEASE_TAG @assets `
+              --target $env:FULL_SHA `
+              --prerelease `
+              --title "Epsilon AI Reviewer ($($env:RELEASE_TAG))" `
+              --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }
+
+          $releaseUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$($env:RELEASE_TAG)"
+          @(
+            "## Windows Reviewer Build Complete",
+            "",
+            "- Release: [$($env:RELEASE_TAG)]($releaseUrl)",
+            "- Ref: ``$($env:TARGET_REF)`` (``$($env:FULL_SHA)``)"
+          ) -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
