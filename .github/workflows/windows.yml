@@ -1,0 +1,88 @@
+name: Reviewer Windows x64
+on:
+  push:
+    branches: [build/reviewer-zh-83cc75f]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 83cc75fa525645101fe6c06b2fdee7e1bbc0b46a
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          server-id: github
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build desktop backend
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: .\mvnw.cmd -B -ntp -pl epsilon-reviewer/backend -am -Pdesktop -DskipTests package
+      - name: Stage model and runtime resources
+        working-directory: epsilon-reviewer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function DownloadAsset($tag,$file,$digest) {
+            curl.exe -fsSL --retry 3 "https://github.com/KoutaChan/Epsilon/releases/download/$tag/$file" -o $file
+            if ((Get-FileHash $file).Hash -ne $digest) { throw $file }
+          }
+          DownloadAsset epsilon-prism-3p-u3-v413 Epsilon-AI-Reviewer-Setup-win-x64.exe 915254001678c496285bad681c06c0caad75c5a2d01cadde593ef9bed5caa1c7
+          7z x Epsilon-AI-Reviewer-Setup-win-x64.exe -oextract -y | Out-Null
+          $archive = Get-ChildItem extract -Recurse -Filter '*.7z' | Select-Object -First 1
+          if ($archive) { 7z x $archive.FullName -oextract/app -y | Out-Null }
+          $dll = Get-ChildItem extract -Recurse -Filter torch_cpu.dll | Select-Object -First 1
+          if (!$dll) { Get-ChildItem extract -Recurse | Select-Object -First 60; throw 'No torch DLL' }
+          foreach ($tag in @('epsilon-prism-v760','epsilon-prism-3p-u3-v413')) {
+            $digest = if ($tag -match '3p') {'63094459e10727f0d214e89a298462bc5bc4eda01610d59d6bdf915f09a95952'} else {'d1c269fbbd4153ec4840fe3950cbd62fd14874bbdd263ebd377c7ae38cc48239'}
+            DownloadAsset $tag "$tag.zip" $digest
+            Expand-Archive "$tag.zip" $tag
+          }
+          $models = @()
+          foreach ($tag in @('epsilon-prism-v760','epsilon-prism-3p-u3-v413')) {
+            $three = $tag -match '3p'
+            $models += @{
+              modelId = if ($three) {'epsilon-prism-3p'} else {'epsilon-prism'}
+              revision = $tag
+              displayName = if ($three) {'Epsilon-Prism 3P'} else {'Epsilon-Prism'}
+              version = if ($three) {'u3-v413'} else {'v760'}
+              series = 'epsilon-prism'
+              variant = if ($three) {'TENHOU_3P'} else {'TENHOU_4P'}
+              checkpoint = (Get-ChildItem $tag -Recurse -Filter policy.json | Select-Object -First 1).DirectoryName
+              options = @{device='cpu'}
+            }
+          }
+          @{models=$models;defaultModels=@($models | ForEach-Object { @{modelId=$_.modelId;revision=$_.revision} })} | ConvertTo-Json -Depth 8 | Set-Content models.json
+          Get-Content models.json
+          jlink --add-modules java.se,jdk.crypto.ec,jdk.unsupported,jdk.charsets,jdk.zipfs,jdk.localedata --strip-debug --no-header-files --no-man-pages --output runtime
+          npm ci
+          if ($LASTEXITCODE) { throw 'npm ci' }
+          node desktop/scripts/stage-engine.mjs --runtime runtime --jar backend/target/epsilon-reviewer-1.0-SNAPSHOT-desktop.jar --models models.json --libtorch $dll.DirectoryName
+          if ($LASTEXITCODE) { Get-ChildItem $env:TEMP -Recurse -Filter engine-stderr.log | Get-Content -Tail 30; throw 'engine' }
+      - name: Test and package
+        working-directory: epsilon-reviewer
+        run: |
+          npm test
+          if ($LASTEXITCODE) { throw 'tests' }
+          npm run build
+          if ($LASTEXITCODE) { throw 'build' }
+          cd desktop
+          npx --no-install electron-builder --win nsis --x64 --publish never
+          if ($LASTEXITCODE) { throw 'pack' }
+          foreach ($file in @('resources/language/zh/replay.json','locales/zh-CN.pak','resources/engine/runtime/bin/java.exe')) {
+            if (!(Test-Path "release/win-unpacked/$file")) { throw $file }
+          }
+          Get-ChildItem release/*.exe | Get-FileHash | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reviewer-zh-83cc75f-win-x64
+          path: epsilon-reviewer/desktop/release/*.exe
+          if-no-files-found: error
+          compression-level: 0
